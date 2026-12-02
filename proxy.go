@@ -125,7 +125,7 @@ func (a *adapter) scopeCache(body map[string]json.RawMessage, raw []byte, path, 
 	return json.Marshal(body)
 }
 
-// models lists the catalog's models that have a pinned repository.
+// models lists the catalog's models that the gateway client serves.
 func (a *adapter) models(ctx context.Context) []string {
 	models, err := a.gateway.Models(ctx)
 	if err != nil {
