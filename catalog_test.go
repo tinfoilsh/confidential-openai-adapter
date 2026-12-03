@@ -12,22 +12,21 @@ import (
 )
 
 const (
-	pinnedModel     = "glm-5-3"
-	redirectedModel = "llama3-3-70b"
-	unpinnedModel   = "not-a-pinned-model"
-	otherRepo       = "tinfoilsh/confidential-debian"
+	servedModel     = "glm-5-3"
+	repositoryModel = "llama3-3-70b"
+	otherModel      = "gpt-oss-120b"
 	replicaHost     = "replica.example.com"
 )
 
-func TestOnlyPinnedRepositoriesAreServed(t *testing.T) {
+func TestOnlyInferenceProjectsAreServed(t *testing.T) {
 	base, err := url.Parse("https://gateway.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
 	catalog := tinfoil.Catalog{
-		pinnedModel:     {Repo: modelRepos[pinnedModel], Hosts: []string{replicaHost}},
-		redirectedModel: {Repo: otherRepo, Hosts: []string{replicaHost}},
-		unpinnedModel:   {Repo: otherRepo, Hosts: []string{replicaHost}},
+		servedModel:     {Project: "tinfoil-inference/" + servedModel, Hosts: []string{replicaHost}},
+		repositoryModel: {Repo: "tinfoilsh/confidential-" + repositoryModel, Hosts: []string{replicaHost}},
+		otherModel:      {Project: "tinfoilsh/" + otherModel, Hosts: []string{replicaHost}},
 	}
 	root := make([]byte, 32)
 	gw, err := newGateway(base, func() tinfoil.Catalog { return catalog }, root)
@@ -46,11 +45,11 @@ func TestOnlyPinnedRepositoriesAreServed(t *testing.T) {
 	if err := json.Unmarshal(listed.Body.Bytes(), &models); err != nil {
 		t.Fatal(err)
 	}
-	if len(models.Data) != 1 || models.Data[0].ID != pinnedModel {
-		t.Fatalf("listed models = %+v, want only %q", models.Data, pinnedModel)
+	if len(models.Data) != 1 || models.Data[0].ID != servedModel {
+		t.Fatalf("listed models = %+v, want only %q", models.Data, servedModel)
 	}
 
-	for _, model := range []string{redirectedModel, unpinnedModel} {
+	for _, model := range []string{repositoryModel, otherModel} {
 		body := strings.NewReader(`{"model":"` + model + `","messages":[]}`)
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
 		req.Header.Set("Authorization", "Bearer test-key")

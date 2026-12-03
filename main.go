@@ -65,19 +65,13 @@ func main() {
 	}
 }
 
-// newGateway serves only the models in modelRepos, each verified against its
-// pinned repository; the catalog supplies replica hosts and nothing else.
+// newGateway serves the models the catalog offers from Tinfoil's inference
+// config registry projects, each verified against its project.
 func newGateway(base *url.URL, catalog func() tinfoil.Catalog, root []byte) (*tinfoil.GatewayHTTPClient, error) {
-	pins := make(map[string]tinfoil.ModelPin, len(modelRepos))
-	for model, repo := range modelRepos {
-		pins[model] = tinfoil.ModelPin{Repo: repo}
-	}
 	return tinfoil.NewGatewayHTTPClient(context.Background(), &tinfoil.GatewayOptions{
-		URL:              base.String() + "/v1/",
-		Catalog:          catalog,
-		ModelPins:        pins,
-		PinnedModelsOnly: true,
-		UserCacheSecret:  hex.EncodeToString(root),
+		URL:             base.String(),
+		Catalog:         catalog,
+		UserCacheSecret: hex.EncodeToString(root),
 	})
 }
 
