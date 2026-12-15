@@ -91,12 +91,16 @@ func newTestAdapter(t *testing.T, g *fakeGateway) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newAdapter(gw.Transport, base, root)
+	return newAdapter(gw.Transport, base)
 }
 
 func post(handler http.Handler, path, body string) *httptest.ResponseRecorder {
+	return postAs(handler, "test-key", path, body)
+}
+
+func postAs(handler http.Handler, key, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer test-key")
+	req.Header.Set("Authorization", "Bearer "+key)
 	answer := httptest.NewRecorder()
 	handler.ServeHTTP(answer, req)
 	return answer
@@ -110,6 +114,92 @@ func errorMessage(t *testing.T, answer *httptest.ResponseRecorder) string {
 		t.Fatalf("answer %q is not the adapter's error shape: %v", answer.Body, err)
 	}
 	return body.Error.Message
+}
+
+// recordingClient stands in for the gateway client: it keeps what the adapter
+// hands it and answers 200.
+type recordingClient struct {
+	requests []*http.Request
+	bodies   []string
+}
+
+func (c *recordingClient) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	c.requests, c.bodies = append(c.requests, r), append(c.bodies, string(body))
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+}
+
+func TestBodyReachesTheClientAsTheCallerSentIt(t *testing.T) {
+	base, err := url.Parse("https://gateway.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &recordingClient{}
+	handler := newAdapter(client, base)
+
+	const body = `{"model":"` + servedModel + `","prompt_cache_key":"thread-1","user_cache_secret":"chosen-by-the-caller","messages":[]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-key")
+	req.Header.Set("X-Tinfoil-Seal", replicaLabel)
+	answer := httptest.NewRecorder()
+	handler.ServeHTTP(answer, req)
+	if answer.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", answer.Code, http.StatusOK, answer.Body)
+	}
+	if len(client.bodies) != 1 || client.bodies[0] != body {
+		t.Fatalf("client got bodies %q, want the caller's %q", client.bodies, body)
+	}
+	sent := client.requests[0]
+	if got := sent.Header.Get("Content-Type"); got != "application/json" {
+		t.Errorf("client got Content-Type %q, want application/json", got)
+	}
+	if got := sent.Header.Get("X-Tinfoil-Seal"); got != "" {
+		t.Errorf("client got the caller's X-Tinfoil-Seal %q, want none", got)
+	}
+	if got := sent.URL.Host; got != base.Host {
+		t.Errorf("client got a request for %q, want the gateway %q", got, base.Host)
+	}
+}
+
+// cachePrefix is the cache prefix that the gateway got with its latest
+// request for a replica.
+func (g *fakeGateway) cachePrefix(t *testing.T) string {
+	picks := g.seen(http.MethodGet, "/replica-attestation")
+	if len(picks) == 0 {
+		t.Fatal("gateway was not asked for a replica")
+	}
+	return picks[len(picks)-1].Header.Get("X-Tinfoil-Cache-Prefix")
+}
+
+func TestCachePrefixIsBoundToTheKey(t *testing.T) {
+	g := newFakeGateway(t)
+	handler := newTestAdapter(t, g)
+	prefix := func(key, body string) string {
+		postAs(handler, key, "/v1/chat/completions", body)
+		return g.cachePrefix(t)
+	}
+
+	const (
+		thread       = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","messages":[{"role":"user","content":"hello"}]}`
+		otherThread  = `{"model":"` + failingModel + `","prompt_cache_key":"thread-2","messages":[{"role":"user","content":"hello"}]}`
+		callerScoped = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","user_cache_secret":"chosen-by-the-caller","messages":[{"role":"user","content":"hello"}]}`
+	)
+	first := prefix("key-1", thread)
+	if first == "" {
+		t.Fatal("gateway got no cache prefix for a request with a prompt cache key")
+	}
+	if again := prefix("key-1", thread); again != first {
+		t.Errorf("same key and request: prefix %q, then %q", first, again)
+	}
+	for name, other := range map[string]string{
+		"another key":                   prefix("key-2", thread),
+		"another prompt cache key":      prefix("key-1", otherThread),
+		"the caller's own cache secret": prefix("key-1", callerScoped),
+	} {
+		if other == "" || other == first {
+			t.Errorf("%s: prefix %q, want one that differs from %q", name, other, first)
+		}
+	}
 }
 
 func TestModelListComesFromTheGateway(t *testing.T) {

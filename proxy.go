@@ -3,9 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,11 +24,6 @@ const (
 	maxModelList = 1 << 20
 )
 
-const (
-	userCacheSecretField = "user_cache_secret"
-	promptCacheKeyField  = "prompt_cache_key"
-)
-
 // requestedModel is the context key of the model that a forwarded request
 // names.
 type requestedModel struct{}
@@ -40,13 +32,12 @@ type adapter struct {
 	proxy *httputil.ReverseProxy
 	// models is where the gateway lists the models that it serves.
 	models string
-	root   []byte
 }
 
 // newAdapter serves the gateway at gateway through sealing, the gateway
 // client's transport.
-func newAdapter(sealing http.RoundTripper, gateway *url.URL, root []byte) http.Handler {
-	a := &adapter{proxy: newProxy(gateway, sealing), models: gateway.Scheme + "://" + gateway.Host + modelsPath, root: root}
+func newAdapter(sealing http.RoundTripper, gateway *url.URL) http.Handler {
+	a := &adapter{proxy: newProxy(gateway, sealing), models: gateway.Scheme + "://" + gateway.Host + modelsPath}
 	a.proxy.ErrorHandler = a.fail
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
@@ -94,8 +85,7 @@ func (a *adapter) fail(w http.ResponseWriter, r *http.Request, err error) {
 
 func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
 	// The gateway validates the key.
-	apiKey := r.Header.Get("Authorization")
-	if apiKey == "" {
+	if r.Header.Get("Authorization") == "" {
 		writeError(w, http.StatusUnauthorized, "missing API key")
 		return
 	}
@@ -107,10 +97,6 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
 	if json.Unmarshal(raw, &body) != nil {
 		writeError(w, http.StatusBadRequest, "body must be a JSON object")
-		return
-	}
-	if raw, err = a.scopeCache(body, raw, r.URL.Path, apiKey); err != nil {
-		writeError(w, http.StatusBadRequest, "could not scope prompt cache")
 		return
 	}
 
@@ -126,22 +112,6 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
 func (a *adapter) list(w http.ResponseWriter, r *http.Request) {
 	r.Body, r.ContentLength, r.TransferEncoding = http.NoBody, 0, nil
 	a.proxy.ServeHTTP(w, r)
-}
-
-// scopeCache sets a per-API-key cache secret, split by prompt_cache_key when
-// given; the SDK derives cache_salt from it. Limited to prefix-cache paths.
-func (a *adapter) scopeCache(body map[string]json.RawMessage, raw []byte, path, apiKey string) ([]byte, error) {
-	if !strings.HasSuffix(path, "/completions") && !strings.HasSuffix(path, "/responses") {
-		return raw, nil
-	}
-	mac := hmac.New(sha256.New, a.root)
-	mac.Write([]byte(apiKey))
-	if key := unquote(body[promptCacheKeyField]); key != "" {
-		mac = hmac.New(sha256.New, mac.Sum(nil))
-		mac.Write([]byte(key))
-	}
-	body[userCacheSecretField] = json.RawMessage(`"` + hex.EncodeToString(mac.Sum(nil)) + `"`)
-	return json.Marshal(body)
 }
 
 // served lists the models that the gateway serves.
