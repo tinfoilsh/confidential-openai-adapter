@@ -42,7 +42,7 @@ func main() {
 	}
 
 	// Leave WriteTimeout unset for long-running streamed completions.
-	srv := &http.Server{Addr: *addr, Handler: newAdapter(gw.Transport, base), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: newAdapter(gw.Transport, base, root), ReadHeaderTimeout: 10 * time.Second}
 	signalled, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	context.AfterFunc(signalled, func() { srv.Shutdown(context.Background()) })
 

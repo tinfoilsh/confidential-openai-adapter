@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -91,7 +93,7 @@ func newTestAdapter(t *testing.T, g *fakeGateway) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newAdapter(gw.Transport, base)
+	return newAdapter(gw.Transport, base, root)
 }
 
 func post(handler http.Handler, path, body string) *httptest.ResponseRecorder {
@@ -129,16 +131,80 @@ func (c *recordingClient) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
 }
 
-func TestBodyReachesTheClientAsTheCallerSentIt(t *testing.T) {
+// newRecordedAdapter returns an adapter with a root secret of its own that
+// hands its requests to client.
+func newRecordedAdapter(t *testing.T, client *recordingClient) (http.Handler, *url.URL) {
 	base, err := url.Parse("https://gateway.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &recordingClient{}
-	handler := newAdapter(client, base)
+	root := make([]byte, 32)
+	if _, err := rand.Read(root); err != nil {
+		t.Fatal(err)
+	}
+	return newAdapter(client, base, root), base
+}
 
-	const body = `{"model":"` + servedModel + `","prompt_cache_key":"thread-1","user_cache_secret":"chosen-by-the-caller","messages":[]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+func TestEachKeyGetsItsOwnCacheSecret(t *testing.T) {
+	client := &recordingClient{}
+	handler, _ := newRecordedAdapter(t, client)
+	// secret is the cache secret in the body that the client got for a
+	// request of key, with the request's other members as the caller sent them.
+	secret := func(key, path, body string) string {
+		if answer := postAs(handler, key, path, body); answer.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", answer.Code, http.StatusOK, answer.Body)
+		}
+		var got, sent map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(client.bodies[len(client.bodies)-1]), &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(body), &sent); err != nil {
+			t.Fatal(err)
+		}
+		var value string
+		if err := json.Unmarshal(got[userCacheSecretField], &value); err != nil || value == "" {
+			t.Fatalf("client got cache secret %s for %s, want a non-empty string", got[userCacheSecretField], path)
+		}
+		delete(got, userCacheSecretField)
+		delete(sent, userCacheSecretField)
+		if !reflect.DeepEqual(got, sent) {
+			t.Errorf("client got members %s, want the caller's %s", got, sent)
+		}
+		return value
+	}
+
+	const (
+		thread      = `{"model":"` + servedModel + `","prompt_cache_key":"thread-1","messages":[]}`
+		otherThread = `{"model":"` + servedModel + `","prompt_cache_key":"thread-2","messages":[]}`
+		chosen      = "chosen-by-the-caller"
+		withOwn     = `{"model":"` + servedModel + `","prompt_cache_key":"thread-1","user_cache_secret":"` + chosen + `","messages":[]}`
+	)
+	first := secret("key-1", "/v1/chat/completions", thread)
+	for name, same := range map[string]string{
+		"the same request again":         secret("key-1", "/v1/chat/completions", thread),
+		"another prompt cache key":       secret("key-1", "/v1/chat/completions", otherThread),
+		"a cache secret of the caller's": secret("key-1", "/v1/chat/completions", withOwn),
+		"the responses path":             secret("key-1", "/v1/responses", thread),
+		"the completions path":           secret("key-1", "/v1/completions", thread),
+	} {
+		if same != first {
+			t.Errorf("%s: cache secret %q, want the key's %q", name, same, first)
+		}
+	}
+	if first == chosen {
+		t.Errorf("client got the caller's cache secret %q", chosen)
+	}
+	if other := secret("key-2", "/v1/chat/completions", thread); other == first {
+		t.Errorf("two keys got the same cache secret %q", first)
+	}
+}
+
+func TestPathWithoutACacheSecretIsUntouched(t *testing.T) {
+	client := &recordingClient{}
+	handler, base := newRecordedAdapter(t, client)
+
+	const body = `{"model":"` + servedModel + `","user_cache_secret":"chosen-by-the-caller","input":"x"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer test-key")
 	req.Header.Set("X-Tinfoil-Seal", replicaLabel)
 	answer := httptest.NewRecorder()
@@ -180,21 +246,25 @@ func TestCachePrefixIsBoundToTheKey(t *testing.T) {
 	}
 
 	const (
-		thread       = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","messages":[{"role":"user","content":"hello"}]}`
-		otherThread  = `{"model":"` + failingModel + `","prompt_cache_key":"thread-2","messages":[{"role":"user","content":"hello"}]}`
-		callerScoped = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","user_cache_secret":"chosen-by-the-caller","messages":[{"role":"user","content":"hello"}]}`
+		thread      = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","messages":[{"role":"user","content":"hello"}]}`
+		otherThread = `{"model":"` + failingModel + `","prompt_cache_key":"thread-2","messages":[{"role":"user","content":"hello"}]}`
+		withOwn     = `{"model":"` + failingModel + `","prompt_cache_key":"thread-1","user_cache_secret":"chosen-by-the-caller","messages":[{"role":"user","content":"hello"}]}`
 	)
 	first := prefix("key-1", thread)
 	if first == "" {
 		t.Fatal("gateway got no cache prefix for a request with a prompt cache key")
 	}
-	if again := prefix("key-1", thread); again != first {
-		t.Errorf("same key and request: prefix %q, then %q", first, again)
+	for name, same := range map[string]string{
+		"the same request again":         prefix("key-1", thread),
+		"a cache secret of the caller's": prefix("key-1", withOwn),
+	} {
+		if same != first {
+			t.Errorf("%s: prefix %q, want the key's %q", name, same, first)
+		}
 	}
 	for name, other := range map[string]string{
-		"another key":                   prefix("key-2", thread),
-		"another prompt cache key":      prefix("key-1", otherThread),
-		"the caller's own cache secret": prefix("key-1", callerScoped),
+		"another key":              prefix("key-2", thread),
+		"another prompt cache key": prefix("key-1", otherThread),
 	} {
 		if other == "" || other == first {
 			t.Errorf("%s: prefix %q, want one that differs from %q", name, other, first)
