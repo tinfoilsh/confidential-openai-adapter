@@ -17,7 +17,7 @@ shim:
 
 networks:
   upstream:
-    # Attestation hosts are discovered at startup; allowlists do not support wildcards.
+    # The adapter contacts the gateway only: requests and replica attestations go through it.
     egress: open
 
 containers:

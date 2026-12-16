@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,21 +23,31 @@ import (
 const maxRequestBody = 8 << 20
 
 const (
-	userCacheSecretField = "user_cache_secret"
-	promptCacheKeyField  = "prompt_cache_key"
+	modelsPath   = "/v1/models"
+	maxModelList = 1 << 20
 )
 
+const userCacheSecretField = "user_cache_secret"
+
+// requestedModel is the context key of the model that a forwarded request
+// names.
+type requestedModel struct{}
+
 type adapter struct {
-	gateway *tinfoil.GatewayHTTPClient
-	proxy   *httputil.ReverseProxy
-	root    []byte
+	proxy *httputil.ReverseProxy
+	// models is where the gateway lists the models that it serves.
+	models string
+	root   []byte
 }
 
-func newAdapter(gw *tinfoil.GatewayHTTPClient, gateway *url.URL, root []byte) http.Handler {
-	a := &adapter{gateway: gw, proxy: newProxy(gateway, gw.Transport), root: root}
+// newAdapter serves the gateway at gateway through sealing, the gateway
+// client's transport.
+func newAdapter(sealing http.RoundTripper, gateway *url.URL, root []byte) http.Handler {
+	a := &adapter{proxy: newProxy(gateway, sealing), models: gateway.Scheme + "://" + gateway.Host + modelsPath, root: root}
+	a.proxy.ErrorHandler = a.fail
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
-	mux.HandleFunc("GET /v1/models", a.list)
+	mux.HandleFunc("GET "+modelsPath, a.list)
 	mux.HandleFunc("POST /v1/", a.forward)
 	return mux
 }
@@ -54,11 +65,28 @@ func newProxy(gateway *url.URL, sealing http.RoundTripper) *httputil.ReverseProx
 		},
 		Transport:     sealing,
 		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Error("upstream failed", "path", r.URL.Path, "error", err)
-			writeError(w, http.StatusBadGateway, "gateway unavailable")
-		},
 	}
+}
+
+// fail answers a request that the gateway client did not complete. The
+// client refuses a request for a model that the gateway does not serve, which
+// is answered with the models that it serves, and a request that it does not
+// send as it is, which is answered with the client's reason. Any other
+// failure is the gateway's.
+func (a *adapter) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var refused *tinfoil.Error
+	if !errors.As(err, &refused) || !errors.Is(refused, tinfoil.ErrConfiguration) {
+		slog.Error("upstream failed", "path", r.URL.Path, "error", err)
+		writeError(w, http.StatusBadGateway, "gateway unavailable")
+		return
+	}
+	if want, named := r.Context().Value(requestedModel{}).(string); named {
+		if models, err := a.served(r.Context()); err == nil && !slices.Contains(models, want) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("unknown model %q: this endpoint serves %s", want, strings.Join(models, ", ")))
+			return
+		}
+	}
+	writeError(w, http.StatusBadRequest, refused.Err.Error())
 }
 
 func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
@@ -78,15 +106,6 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "body must be a JSON object")
 		return
 	}
-	models := a.models(r.Context())
-	if len(models) == 0 {
-		writeError(w, http.StatusServiceUnavailable, "gateway catalog unavailable")
-		return
-	}
-	if want := unquote(body["model"]); !slices.Contains(models, want) {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("unknown model %q: this endpoint serves %s", want, strings.Join(models, ", ")))
-		return
-	}
 	if raw, err = a.scopeCache(body, raw, r.URL.Path, apiKey); err != nil {
 		writeError(w, http.StatusBadRequest, "could not scope prompt cache")
 		return
@@ -96,42 +115,55 @@ func (a *adapter) forward(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
 	r.ContentLength = int64(len(raw))
+	a.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestedModel{}, unquote(body["model"]))))
+}
+
+// list answers with the gateway's model list. The gateway client asks the
+// gateway for it only with a request that carries no body.
+func (a *adapter) list(w http.ResponseWriter, r *http.Request) {
+	r.Body, r.ContentLength, r.TransferEncoding = http.NoBody, 0, nil
 	a.proxy.ServeHTTP(w, r)
 }
 
-func (a *adapter) list(w http.ResponseWriter, r *http.Request) {
-	models := a.models(r.Context())
-	data := make([]map[string]string, 0, len(models))
-	for _, name := range models {
-		data = append(data, map[string]string{"id": name, "object": "model", "owned_by": "tinfoil"})
-	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
-}
-
-// scopeCache sets a per-API-key cache secret, split by prompt_cache_key when
-// given; the SDK derives cache_salt from it. Limited to prefix-cache paths.
+// scopeCache sets a per-API-key cache secret in place of any that the caller
+// sent; the SDK derives cache_salt from it. Limited to prefix-cache paths.
 func (a *adapter) scopeCache(body map[string]json.RawMessage, raw []byte, path, apiKey string) ([]byte, error) {
 	if !strings.HasSuffix(path, "/completions") && !strings.HasSuffix(path, "/responses") {
 		return raw, nil
 	}
 	mac := hmac.New(sha256.New, a.root)
 	mac.Write([]byte(apiKey))
-	if key := unquote(body[promptCacheKeyField]); key != "" {
-		mac = hmac.New(sha256.New, mac.Sum(nil))
-		mac.Write([]byte(key))
-	}
 	body[userCacheSecretField] = json.RawMessage(`"` + hex.EncodeToString(mac.Sum(nil)) + `"`)
 	return json.Marshal(body)
 }
 
-// models lists the catalog's models that the gateway client serves.
-func (a *adapter) models(ctx context.Context) []string {
-	models, err := a.gateway.Models(ctx)
+// served lists the models that the gateway serves.
+func (a *adapter) served(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.models, nil)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return models
+	resp, err := a.proxy.Transport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("model list: status %d", resp.StatusCode)
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxModelList)).Decode(&list); err != nil {
+		return nil, err
+	}
+	models := make([]string, len(list.Data))
+	for i, model := range list.Data {
+		models[i] = model.ID
+	}
+	return models, nil
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

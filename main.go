@@ -11,16 +11,12 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	tinfoil "github.com/tinfoilsh/tinfoil-go"
 )
-
-const catalogRefresh = 10 * time.Second
 
 func main() {
 	addr := flag.String("addr", cmp.Or(os.Getenv("TINFOIL_ADDR"), ":8443"), "listen address")
@@ -39,17 +35,14 @@ func main() {
 	root := make([]byte, 32)
 	rand.Read(root)
 
-	var catalog atomic.Pointer[tinfoil.Catalog]
-	catalog.Store(&tinfoil.Catalog{})
-	go refreshCatalog(base, &catalog)
-	gw, err := newGateway(base, func() tinfoil.Catalog { return *catalog.Load() }, root)
+	gw, err := newGateway(base, root)
 	if err != nil {
 		slog.Error("configure gateway", "gateway", base, "error", err)
 		os.Exit(1)
 	}
 
 	// Leave WriteTimeout unset for long-running streamed completions.
-	srv := &http.Server{Addr: *addr, Handler: newAdapter(gw, base, root), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: newAdapter(gw.Transport, base, root), ReadHeaderTimeout: 10 * time.Second}
 	signalled, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	context.AfterFunc(signalled, func() { srv.Shutdown(context.Background()) })
 
@@ -65,42 +58,11 @@ func main() {
 	}
 }
 
-// newGateway serves the models the catalog offers from Tinfoil's inference
+// newGateway serves the models the gateway offers from Tinfoil's inference
 // config registry projects, each verified against its project.
-func newGateway(base *url.URL, catalog func() tinfoil.Catalog, root []byte) (*tinfoil.GatewayHTTPClient, error) {
-	return tinfoil.NewGatewayHTTPClient(context.Background(), &tinfoil.GatewayOptions{
+func newGateway(base *url.URL, root []byte) (*tinfoil.GatewayHTTPClient, error) {
+	return tinfoil.NewGatewayHTTPClient(&tinfoil.GatewayOptions{
 		URL:             base.String(),
-		Catalog:         catalog,
 		UserCacheSecret: hex.EncodeToString(root),
 	})
-}
-
-func refreshCatalog(gateway *url.URL, catalog *atomic.Pointer[tinfoil.Catalog]) {
-	for ; ; time.Sleep(catalogRefresh) {
-		fetched, err := tinfoil.FetchCatalog(context.Background(), gateway.Host)
-		if err != nil {
-			slog.Warn("fetch catalog", "gateway", gateway, "error", err)
-			continue
-		}
-		logCatalogChanges(*catalog.Swap(&fetched), fetched)
-	}
-}
-
-// The gateway lists only replicas passing its health checks, so a replica
-// leaving is one it stopped routing to.
-func logCatalogChanges(prev, next tinfoil.Catalog) {
-	for model, entry := range prev {
-		for _, host := range entry.Hosts {
-			if !slices.Contains(next[model].Hosts, host) {
-				slog.Info("replica left catalog", "model", model, "host", host)
-			}
-		}
-	}
-	for model, entry := range next {
-		for _, host := range entry.Hosts {
-			if !slices.Contains(prev[model].Hosts, host) {
-				slog.Info("replica joined catalog", "model", model, "host", host)
-			}
-		}
-	}
 }
